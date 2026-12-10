@@ -3,16 +3,24 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <!-- tab icon (public/favicon.svg; PNG for browsers without SVG icons) — still the glass icon -->
-    <link rel="icon" type="image/svg+xml" href="/enamel/favicon.svg" />
-    <link rel="icon" type="image/png" sizes="32x32" href="/enamel/favicon-32.png" />
+    <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="assets/favicon-32.png" />
     <title>Enamel</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Lexend:wght@400;700&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="src/styles.css" />
   </head>
-  <body>
-    <div id="root"></div>
-    <script type="module" src="/src/main.jsx"></script>
+  <body data-theme="dark">
+    <!-- Plain ES modules, no build step: serve this folder (python3 -m http.server) and open it. -->
+    <div class="app">
+      <header class="top-bar" id="toolbar"></header>
+      <div class="main">
+        <div class="viz-panel" id="side"></div>
+        <div class="particle-area"><canvas id="sim"></canvas></div>
+      </div>
+      <div class="scrub-bar"><span id="status"></span></div>
+    </div>
+    <script type="module" src="src/main.js"></script>
   </body>
 </html>

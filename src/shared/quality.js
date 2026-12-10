@@ -1,14 +1,17 @@
-// quality.js — performance tiers: the startup speed test, the per-tier render caps, and the
-// runtime adaptation (useAdaptiveQuality). Both tabs report frame work time; the tier steps
-// down when a tab can't keep up and back up when there's headroom (never above the ceiling).
-import { useEffect, useRef, useState } from 'react'
+// quality.js — performance tiers: the startup speed test, what each tier gives up, and the
+// runtime adaptation. The frame loop reports its work time; the tier steps down when it can't keep
+// up and back up when there's headroom (never above the ceiling: the speed test or a manual pick).
+//
+//   const Q = createAdaptiveQuality(tier => …)   // called whenever the tier changes
+//   Q.quality · Q.pick(tier) · Q.recordFrameCost(ms)
+// Also installs window.perfReport() and window.setAutoQuality(on).
 
 // ── Performance tier: startup speed test (ported verbatim from ssp/bonds) ─────────
 // Same two micro-benchmarks and thresholds as the bonds sim, so a tier means the same machine
 // class across sims. Both draw to an offscreen canvas and force a GPU→CPU sync (getImageData),
 // take the min of two timed passes (cold start excluded). The TRAIL time decides the tier:
 //   ≤ 8 ms → hires · 8–13 → detailed · > 13 → simple   (bonds' extra 'low' tier, > 40 ms, maps
-//   to simple here — glass has no lower tier — and is flagged so the dropdown shows it red).
+//   to simple here and is flagged).
 // The result is also the auto-quality CEILING: runtime adaptation may step below it, never above.
 const PERF_PARTICLE_RADIUS = 10   // bonds' PARTICLE_RADIUS — part of the benchmark, keep identical
 function _runPerfBenchmark() {
@@ -92,7 +95,7 @@ export function detectPerformanceTier() {
 
 // Runtime adaptive quality (bonds' algorithm, same constants): the startup test scores the
 // machine once, but capacity drifts (thermal throttling, battery saver, other tabs, heavier
-// states). Both tabs report their real per-frame WORK time; the median of the last 40 samples
+// states). The frame loop reports its real per-frame WORK time; the median of the last 40 samples
 // steps the tier down when it can't keep up and back up when there's lots of headroom. Cooldown,
 // a ceiling (never auto-exceed the startup/user pick) and an anti-oscillation lock stop flapping.
 const Q_TIERS = ['simple', 'detailed', 'hires']
@@ -102,122 +105,60 @@ const _median = arr => { const a = arr.slice().sort((x, y) => x - y), m = a.leng
 
 const QUALITY_DEFAULT = 'detailed'
 
-// Per-tier render caps. Keep this the single place that decides what a tier gives up.
-//
-// Measured at 4x CPU throttle (our stand-in for an old Chromebook), the melt tab is
-// ~53% native canvas rasterisation and ~26% physics JS; the Bulk Material tab is
-// ~45% rasterisation and ~34% stepSandPhysics. So the caps target raster first and
-// grain count second — not the melt physics, which is deferred to a spatial hash.
+// Per-tier caps — the single place that decides what a tier gives up (same levers as glass):
+//   maxDpr     canvas resolution: dpr 2 costs ~2–4× the fill of dpr 1 (and tracks browser zoom)
+//   fieldBlur  the full-canvas blur on the live field layer; off = crisp lenses, still coloured
+//   chargeLite charge halos as flat discs instead of per-particle gradients
 const QUALITY = {
-  // Hi-Res — everything in 'detailed' plus frame interpolation: freed atoms are drawn between
-  // physics steps so motion is buttery even when the sim steps less often than the display
-  // refreshes. Only worth it on hardware with frames to spare (it's a draw-time lerp, cheap,
-  // but pointless on machines that can't render the extra frames). Detection never selects it;
-  // it is a manual opt-in from the dev panel.
-  hires: {
-    physBudgetMs:    14,     // Bulk: max physics ms per frame before dropping backlog (see box loop)
-    bondStrainField: true,
-    chargeGradient:  true,
-    interpolate:     true,
-    maxDpr:          2,
-    sandGrainScale:  1,
-    blobGlowBlur:    true,
-  },
-  // Full fidelity. maxDpr 2 is not a downgrade for a normal 1x or 2x panel; it only
-  // clamps the pathological case of a high-DPI panel plus browser zoom.
-  detailed: {
-    physBudgetMs:    12,
-    bondStrainField: true,
-    chargeGradient:  true,
-    interpolate:     false,
-    maxDpr:          2,
-    sandGrainScale:  1,
-    blobGlowBlur:    true,
-  },
-  // Weak machines.
-  //  · bondStrainField — gates ONLY the field's full-canvas blur(2px) (~7 ms/frame), not the
-  //    field itself. On 'simple' the strain field still draws (crisp lens shapes, composited),
-  //    so "strained bond → pink" survives; only the Gaussian is dropped. See renderer fieldBlur.
-  //  · maxDpr 1 — the biggest single render win: dpr 2 costs 2.2x per melt frame, and
-  //    devicePixelRatio tracks browser zoom, so this also caps a zoomed-in student.
-  //    Cost: atoms look slightly soft on a high-DPI panel.
-  //  · sandGrainScale — PARKED AT 1. Halving it measured 68 -> 30 ms/frame on the
-  //    Bulk tab (the single biggest win available there), but it is NOT SAFE YET:
-  //    the melt-progression calls are rate-limited per FRAME with absolute caps —
-  //    mergeSilicateGrains(..., maxMerges: 3) and convertLargeNaGrains' "one per
-  //    frame" — so halving the grain count roughly doubles the FRACTION of the pile
-  //    that melts per frame, and sand visibly melts faster on 'simple'. Screenshots
-  //    confirmed it: the pile reads as flat orange goo instead of discrete grains
-  //    turning into blobs. Make those rates frame-rate- and count-independent first
-  //    (see "Frame-rate-coupled behaviour" in CLAUDE.md), then set this to 0.5.
-  //  · blobGlowBlur — drops the decorative outer heat-glow blurs (up to blur(12px),
-  //    full canvas). The metaball mask that gives the blob its shape is kept, so the
-  //    melt still reads as a blob.
-  // Atoms, bonds, grains and the blob all still draw: every interaction being taught
-  // survives this tier. Only soft glows and resolution go.
-  simple: {
-    physBudgetMs:    8,
-    bondStrainField: false,
-    chargeGradient:  false,   // charge halos still draw, but as flat discs (no per-atom gradient)
-    interpolate:     false,
-    maxDpr:          1,
-    sandGrainScale:  1,
-    blobGlowBlur:    false,
-  },
+  hires:    { maxDpr: 2, fieldBlur: true,  chargeLite: false },
+  detailed: { maxDpr: 2, fieldBlur: true,  chargeLite: false },
+  simple:   { maxDpr: 1, fieldBlur: false, chargeLite: true },   // atoms look slightly soft on a high-DPI panel
 }
 export const qualityCaps = tier => QUALITY[tier] ?? QUALITY[QUALITY_DEFAULT]
 
-
-
-// ── useAdaptiveQuality: the quality tier as React state ───────────────────────────────────────
-// quality: current tier · pickQuality(q): manual pick (dropdown / dev panel) · recordFrameCost(ms):
-// each tab's RAF loop reports its frame work time · adaptRef: the adaptation state (ceiling, …).
-// Also installs window.perfReport() and window.setAutoQuality(on).
-export function useAdaptiveQuality() {
-  const [quality, setQuality] = useState(() => detectPerformanceTier().tier ?? QUALITY_DEFAULT)
-  const qualityRef = useRef(quality)
-  qualityRef.current = quality
-  // Adaptive-quality state (see ADAPT). Ceiling = startup verdict, or the user's manual pick.
-  const adaptRef = useRef({ ceiling: detectPerformanceTier().tier ?? QUALITY_DEFAULT, auto: true, costs: [],
-                            lastAt: 0, via: 'init', enteredAt: 0, lastMedian: 0 })
-  // Called by both tabs' RAF loops with that frame's work time (ms). Stable identity.
-  const recordFrameCost = useRef(ms => {
-    const A = adaptRef.current
-    A.costs.push(ms); if (A.costs.length > ADAPT.window) A.costs.shift()
-    if (!A.auto) return
-    const now = performance.now()
-    if (now - A.lastAt < ADAPT.cooldownMs || A.costs.length < ADAPT.minSamples) return
-    const q = qualityRef.current, med = A.lastMedian = _median(A.costs), budget = qBudgetMs(q)
-    const cur = Q_TIERS.indexOf(q), ceil = Q_TIERS.indexOf(A.ceiling)
-    let next = null, via = null
-    if (med > budget * ADAPT.downFactor && cur > 0) {
-      if (A.via === 'up' && now - A.enteredAt < ADAPT.oscWindowMs) A.ceiling = Q_TIERS[cur - 1]   // flapping → lock lower
-      next = Q_TIERS[cur - 1]; via = 'down'
-    } else if (cur < ceil) {
-      const upFactor = Q_TIERS[cur + 1] === 'hires' ? 0.15 : 0.40
-      if (med < budget * upFactor) { next = Q_TIERS[cur + 1]; via = 'up' }
-    }
-    if (next) {
-      A.via = via; A.enteredAt = now; A.lastAt = now; A.costs.length = 0
-      if (window._perfLog) console.log(`[adapt] ${via} → ${next}  (median ${med.toFixed(1)} ms, budget ${budget.toFixed(1)} ms)`)
-      setQuality(next)
-    }
-  }).current
-  // Manual pick (dropdown / dev panel): authoritative — becomes the ceiling, clears any lock.
-  const pickQuality = q => {
-    const A = adaptRef.current
-    A.ceiling = q; A.via = 'manual'; A.enteredAt = A.lastAt = performance.now(); A.costs.length = 0
-    setQuality(q)
+export function createAdaptiveQuality(onChange) {
+  const st = detectPerformanceTier()
+  const Q = {
+    quality: st.tier ?? QUALITY_DEFAULT,
+    // Ceiling = startup verdict, or the user's manual pick.
+    A: { ceiling: st.tier ?? QUALITY_DEFAULT, auto: true, costs: [], lastAt: 0, via: 'init', enteredAt: 0, lastMedian: 0 },
+    set(q) { if (q !== Q.quality) { Q.quality = q; onChange?.(q) } },
+    // Manual pick (dropdown): authoritative — becomes the ceiling, clears any lock.
+    pick(q) {
+      const A = Q.A
+      A.ceiling = q; A.via = 'manual'; A.enteredAt = A.lastAt = performance.now(); A.costs.length = 0
+      Q.set(q)
+    },
+    recordFrameCost(ms) {
+      const A = Q.A
+      A.costs.push(ms); if (A.costs.length > ADAPT.window) A.costs.shift()
+      if (!A.auto) return
+      const now = performance.now()
+      if (now - A.lastAt < ADAPT.cooldownMs || A.costs.length < ADAPT.minSamples) return
+      const q = Q.quality, med = A.lastMedian = _median(A.costs), budget = qBudgetMs(q)
+      const cur = Q_TIERS.indexOf(q), ceil = Q_TIERS.indexOf(A.ceiling)
+      let next = null, via = null
+      if (med > budget * ADAPT.downFactor && cur > 0) {
+        if (A.via === 'up' && now - A.enteredAt < ADAPT.oscWindowMs) A.ceiling = Q_TIERS[cur - 1]   // flapping → lock lower
+        next = Q_TIERS[cur - 1]; via = 'down'
+      } else if (cur < ceil) {
+        const upFactor = Q_TIERS[cur + 1] === 'hires' ? 0.15 : 0.40
+        if (med < budget * upFactor) { next = Q_TIERS[cur + 1]; via = 'up' }
+      }
+      if (next) {
+        A.via = via; A.enteredAt = now; A.lastAt = now; A.costs.length = 0
+        if (window._perfLog) console.log(`[adapt] ${via} → ${next}  (median ${med.toFixed(1)} ms, budget ${budget.toFixed(1)} ms)`)
+        Q.set(next)
+      }
+    },
   }
-  useEffect(() => {
-    window.perfReport = () => {
-      const A = adaptRef.current, st = detectPerformanceTier()
-      console.table({ quality: qualityRef.current, ceiling: A.ceiling, autoQuality: A.auto,
-        'median frame work': A.costs.length ? _median(A.costs).toFixed(1) + ' ms' : '—',
-        'frame budget': qBudgetMs(qualityRef.current).toFixed(1) + ' ms', samples: A.costs.length,
-        enteredVia: A.via, 'speed test grad': st.grad?.toFixed(1) + ' ms', 'speed test trail': st.trail?.toFixed(1) + ' ms' })
-    }
-    window.setAutoQuality = on => { adaptRef.current.auto = !!on; if (!on) adaptRef.current.costs.length = 0; return adaptRef.current.auto }
-  }, [])
-  return { quality, adaptRef, recordFrameCost, pickQuality }
+  window.perfReport = () => {
+    const A = Q.A
+    console.table({ quality: Q.quality, ceiling: A.ceiling, autoQuality: A.auto,
+      'median frame work': A.costs.length ? _median(A.costs).toFixed(1) + ' ms' : '—',
+      'frame budget': qBudgetMs(Q.quality).toFixed(1) + ' ms', samples: A.costs.length,
+      enteredVia: A.via, 'speed test grad': st.grad?.toFixed(1) + ' ms', 'speed test trail': st.trail?.toFixed(1) + ' ms' })
+  }
+  window.setAutoQuality = on => { Q.A.auto = !!on; if (!on) Q.A.costs.length = 0; return Q.A.auto }
+  return Q
 }
